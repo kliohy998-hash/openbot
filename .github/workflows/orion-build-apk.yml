@@ -6,6 +6,12 @@ name: Orion OpenBot APK (debug arm64)
 # local path documented by scripts/mobile-android.ts upstream.
 on:
   workflow_dispatch:
+  push:
+    branches: [orion-openbot]
+    paths:
+      - ".github/workflows/orion-build-apk.yml"
+      - "apps/mobile/**"
+      - "packages/**"
 
 permissions:
   contents: read
