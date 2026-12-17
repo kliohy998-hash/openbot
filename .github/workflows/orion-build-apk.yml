@@ -1,0 +1,116 @@
+name: Orion OpenBot APK (debug arm64)
+
+# Builds the real OpenBot mobile client (apps/mobile, Expo) from this fork's
+# orion-openbot branch into a debug-signed arm64 APK. No Expo/EAS account,
+# no Play signing key, no secrets: expo prebuild + Gradle directly, the same
+# local path documented by scripts/mobile-android.ts upstream.
+on:
+  workflow_dispatch:
+  push:
+    branches: [orion-openbot]
+    paths:
+      - ".github/workflows/orion-build-apk.yml"
+      - "apps/mobile/**"
+      - "packages/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: orion-openbot-apk
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build debug arm64 APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CI: "1"
+      EXPO_NO_TELEMETRY: "1"
+      ORG_GRADLE_PROJECT_reactNativeArchitectures: "arm64-v8a"
+    steps:
+      - name: Free runner disk
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Bun and Node
+        uses: ./.github/actions/setup-bun
+        with:
+          install: none
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Same memory settings as upstream release-android.yml: Skia/Reanimated
+      # native builds with R8 can exhaust the runner without them.
+      - name: Give Gradle more memory
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle
+          echo 'org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=2g -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8' >> ~/.gradle/gradle.properties
+          echo 'org.gradle.workers.max=2' >> ~/.gradle/gradle.properties
+          sudo fallocate -l 8G /swapfile-build || true
+          sudo chmod 600 /swapfile-build || true
+          sudo mkswap /swapfile-build || true
+          sudo swapon /swapfile-build || true
+          free -h
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Prebuild Android project
+        working-directory: apps/mobile
+        shell: bash
+        run: |
+          printf 'y\n' | bunx expo prebuild --platform android --no-clean --no-install
+
+      - name: Build debug arm64 APK
+        working-directory: apps/mobile/android
+        run: ./gradlew assembleDebug --no-daemon -PreactNativeArchitectures=arm64-v8a
+
+      - name: Validate APK
+        shell: bash
+        run: |
+          set -u
+          APK="$GITHUB_WORKSPACE/apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk"
+          OUT="$RUNNER_TEMP/orion-validation.txt"
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
+          {
+            echo "commit: $GITHUB_SHA"
+            echo "branch: $GITHUB_REF_NAME"
+            echo "apk_path: $APK"
+            ls -l "$APK"
+            sha256sum "$APK"
+            echo "--- aapt2 badging ---"
+            "$BT/aapt2" dump badging "$APK" | head -40
+            echo "--- permissions ---"
+            "$BT/aapt2" dump permissions "$APK"
+            echo "--- apksigner verify ---"
+            "$BT/apksigner" verify --verbose --print-certs "$APK"
+            echo "--- zipalign check ---"
+            "$BT/zipalign" -c -v 4 "$APK" | tail -3
+            echo "--- native libs ---"
+            unzip -l "$APK" | grep -E "lib/|\.so" | head -60
+          } > "$OUT" 2>&1 || true
+          cat "$OUT"
+          cp "$OUT" "$GITHUB_WORKSPACE/orion-validation.txt"
+          test -f "$APK"
+
+      - name: Upload APK and validation
+        uses: actions/upload-artifact@v4
+        with:
+          name: orion-openbot-debug-arm64-${{ github.run_id }}
+          path: |
+            apps/mobile/android/app/build/outputs/apk/debug/app-debug.apk
+            orion-validation.txt
+          if-no-files-found: error
+          retention-days: 7
